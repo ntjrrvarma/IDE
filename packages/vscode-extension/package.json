@@ -1,0 +1,84 @@
+{
+  "name": "opencursor",
+  "displayName": "OpenCursor AI",
+  "description": "Cursor-style BYOK & local LLM coding assistant supporting OpenAI, Anthropic, Gemini, OpenRouter, custom OpenAI-compatible APIs, Ollama, LM Studio, and llama.cpp.",
+  "version": "0.1.0",
+  "publisher": "opencursor",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "opencursor",
+          "title": "OpenCursor AI",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "opencursor": [
+        {
+          "type": "webview",
+          "id": "opencursor.askView",
+          "name": "Ask Chat"
+        },
+        {
+          "type": "webview",
+          "id": "opencursor.modelsView",
+          "name": "Models & Keys"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "opencursor.openAsk",
+        "title": "OpenCursor: Open Ask Chat"
+      },
+      {
+        "command": "opencursor.openModels",
+        "title": "OpenCursor: Open Models & Keys"
+      },
+      {
+        "command": "opencursor.refreshLocalModels",
+        "title": "OpenCursor: Refresh Local LLMs"
+      },
+      {
+        "command": "opencursor.attachActiveFile",
+        "title": "OpenCursor: Attach Active File to Ask"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "opencursor.openAsk",
+        "key": "ctrl+shift+l",
+        "mac": "cmd+shift+l"
+      }
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "node scripts/bundle.mjs",
+    "package": "npm run build && npx vsce package --no-dependencies --allow-missing-repository -o opencursor-0.1.0.vsix"
+  },
+  "dependencies": {
+    "@ide/ai-protocol": "*",
+    "@ide/vscode-ai-contrib": "*"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.4.0",
+    "esbuild": "^0.25.2"
+  }
+}

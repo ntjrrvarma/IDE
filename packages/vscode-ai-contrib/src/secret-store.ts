@@ -9,6 +9,13 @@ export interface SafeStorageLike {
   decryptString(enc: Buffer): string;
 }
 
+export interface SecretStoreLike {
+  setKey(provider: ProviderId, apiKey: string): Promise<void>;
+  getKey(provider: ProviderId): Promise<string | null>;
+  deleteKey(provider: ProviderId): Promise<void>;
+  listConfiguredProviders(): Promise<ProviderId[]>;
+}
+
 export interface SecretStoreOptions {
   storageFilePath: string;
   safeStorage?: SafeStorageLike;

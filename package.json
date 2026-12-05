@@ -12,7 +12,8 @@
     "build": "npm run build --workspaces --if-present",
     "fork:check": "node scripts/check-prereqs.mjs",
     "fork:bootstrap": "node scripts/bootstrap-fork.mjs",
-    "sidecar:smoke": "node scripts/sidecar-smoke.mjs"
+    "sidecar:smoke": "node scripts/sidecar-smoke.mjs",
+    "ext:package": "npm --workspace=opencursor run package"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

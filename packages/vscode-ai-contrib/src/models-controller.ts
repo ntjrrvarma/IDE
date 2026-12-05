@@ -5,7 +5,7 @@ import {
   type RoutingConfig,
   type TaskRole,
 } from '@ide/ai-protocol';
-import { SecretStore } from './secret-store.js';
+import { type SecretStoreLike } from './secret-store.js';
 import { type SidecarClientLike } from './sidecar-supervisor.js';
 
 export interface ModelsState {
@@ -71,7 +71,7 @@ function cloneState(state: ModelsState): ModelsState {
  * local/cloud model discovery, per-role routing, and status-bar summary state.
  */
 export class ModelsController {
-  readonly #secretStore: SecretStore;
+  readonly #secretStore: SecretStoreLike;
   readonly #sidecar: SidecarClientLike;
   readonly #listeners = new Set<(state: ModelsState) => void>();
   readonly #providerBaseUrls = new Map<ProviderId, string>();
@@ -88,7 +88,7 @@ export class ModelsController {
     statusBarLabel: computeStatusBarLabel(createEmptyRouting(), []),
   };
 
-  constructor(secretStore: SecretStore, sidecar: SidecarClientLike) {
+  constructor(secretStore: SecretStoreLike, sidecar: SidecarClientLike) {
     this.#secretStore = secretStore;
     this.#sidecar = sidecar;
     this.#unsubscribeReady =

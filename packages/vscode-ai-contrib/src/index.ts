@@ -1,6 +1,7 @@
 export {
   SecretStore,
   type SafeStorageLike,
+  type SecretStoreLike,
   type SecretStoreOptions,
 } from './secret-store.js';
 
