@@ -1,0 +1,16 @@
+{
+  "upstreamRepo": "https://github.com/microsoft/vscode.git",
+  "upstreamTag": "1.99.3",
+  "productName": "OpenCursor IDE",
+  "applicationName": "opencursor",
+  "dataFolderName": ".opencursor",
+  "extensionsGallery": {
+    "serviceUrl": "https://open-vsx.org/vscode/gallery",
+    "itemUrl": "https://open-vsx.org/vscode/item",
+    "cacheUrl": "https://open-vsx.org/vscode/gallery"
+  },
+  "targets": [
+    "win32-x64",
+    "darwin-arm64"
+  ]
+}

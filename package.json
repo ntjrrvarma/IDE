@@ -9,7 +9,10 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "build": "npm run build --workspaces --if-present"
+    "build": "npm run build --workspaces --if-present",
+    "fork:check": "node scripts/check-prereqs.mjs",
+    "fork:bootstrap": "node scripts/bootstrap-fork.mjs",
+    "sidecar:smoke": "node scripts/sidecar-smoke.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

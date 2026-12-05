@@ -1,0 +1,8 @@
+diff --git a/src/vs/workbench/workbench.desktop.main.ts b/src/vs/workbench/workbench.desktop.main.ts
+--- a/src/vs/workbench/workbench.desktop.main.ts
++++ b/src/vs/workbench/workbench.desktop.main.ts
+@@ -4,3 +4,4 @@
+ // Standard desktop workbench contributions
+ import './contrib/welcomeGettingStarted/browser/gettingStarted.contribution.js';
+ import './contrib/chat/browser/chat.contribution.js';
++import './contrib/ai/workbench-registration.js';

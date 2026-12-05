@@ -1,0 +1,22 @@
+diff --git a/product.json b/product.json
+--- a/product.json
++++ b/product.json
+@@ -1,8 +1,11 @@
+ {
+-	"nameShort": "Code - OSS",
+-	"nameLong": "Code - OSS",
+-	"applicationName": "code-oss",
+-	"dataFolderName": ".vscode-oss",
++	"nameShort": "OpenCursor IDE",
++	"nameLong": "OpenCursor IDE",
++	"applicationName": "opencursor",
++	"dataFolderName": ".opencursor",
+ 	"win32MutexName": "vscodeoss",
+-	"licenseName": "MIT"
++	"licenseName": "MIT",
++	"extensionsGallery": {
++		"serviceUrl": "https://open-vsx.org/vscode/gallery",
++		"itemUrl": "https://open-vsx.org/vscode/item",
++		"cacheUrl": "https://open-vsx.org/vscode/gallery"
++	}
+ }
