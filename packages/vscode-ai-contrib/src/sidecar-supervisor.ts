@@ -404,6 +404,7 @@ export class SidecarSupervisor {
         const cleanupStartup = () => {
           clearTimeout(readyTimer);
           child.stdout?.off('data', onStdoutData);
+          child.stdout?.resume();
           child.off('exit', onEarlyExit);
           child.off('error', onEarlyError);
         };
@@ -759,8 +760,11 @@ export class SidecarSupervisor {
         if (restartGen !== this.#generation || this.#state === 'stopped') {
           return;
         }
-        this.#generation += 1;
+        const cleanupGen = ++this.#generation;
         await this.#cleanupActiveProcess();
+        if (cleanupGen !== this.#generation || this.getState() === 'stopped') {
+          return;
+        }
         this.#scheduleRestartOrFail();
       });
     }, delayMs);

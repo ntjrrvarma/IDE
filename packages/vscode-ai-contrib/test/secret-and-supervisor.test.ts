@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { existsSync, watch } from 'node:fs';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -321,10 +322,15 @@ const WebSocketServer = wsMod.WebSocketServer ?? wsMod.default?.WebSocketServer;
 
 let spawnIndex = 1;
 try {
-  const prev = fs.readFileSync(${JSON.stringify(spawnLogFile)}, 'utf8').trim().split('\\n').filter(Boolean);
+  const prev = fs.readFileSync(${JSON.stringify(spawnLogFile)}, 'utf8').trim().split('\\n').filter((l) => l.includes('"type":"spawn"'));
   spawnIndex = prev.length + 1;
 } catch {}
-fs.appendFileSync(${JSON.stringify(spawnLogFile)}, JSON.stringify({ spawnIndex, at: Date.now() }) + '\\n');
+fs.appendFileSync(${JSON.stringify(spawnLogFile)}, JSON.stringify({ type: 'spawn', spawnIndex, at: Date.now() }) + '\\n');
+
+const crashWithCode = (code) => {
+  fs.appendFileSync(${JSON.stringify(spawnLogFile)}, JSON.stringify({ type: 'exit', spawnIndex, at: Date.now() }) + '\\n');
+  process.exit(code);
+};
 
 const token = process.env.IDE_SIDECAR_TOKEN || '';
 const server = http.createServer((_req, res) => {
@@ -340,7 +346,7 @@ server.on('upgrade', (req, socket, head) => {
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
     if (spawnIndex > 1) {
-      setTimeout(() => process.exit(2), 20);
+      setTimeout(() => crashWithCode(2), 20);
     }
     ws.on('message', (raw) => {
       const msg = JSON.parse(raw.toString('utf8'));
@@ -350,7 +356,7 @@ server.on('upgrade', (req, socket, head) => {
         ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { cancelled: true } }));
       } else if (msg.method === 'models.list') {
         // Hang RPC intentionally and crash mid-flight
-        setTimeout(() => process.exit(1), 40);
+        setTimeout(() => crashWithCode(1), 40);
       }
     });
   });
@@ -367,7 +373,7 @@ server.listen(0, '127.0.0.1', () => {
     const supervisor = new SidecarSupervisor({
       sidecarEntryPath: fixtureScript,
       maxRestarts: 3,
-      baseBackoffMs: 40,
+      baseBackoffMs: 60,
       readyTimeoutMs: 5_000,
       requestTimeoutMs: 5_000,
     });
@@ -426,18 +432,23 @@ server.listen(0, '127.0.0.1', () => {
     await waitForCondition(() => supervisor.getState() === 'failed', 8_000);
     expect(supervisor.getState()).toBe('failed');
 
-    const spawns = (await fs.readFile(spawnLogFile, 'utf8'))
+    const events = (await fs.readFile(spawnLogFile, 'utf8'))
       .trim()
       .split('\n')
-      .map((l) => JSON.parse(l) as { spawnIndex: number; at: number });
+      .map((l) => JSON.parse(l) as { type: 'spawn' | 'exit'; spawnIndex: number; at: number });
+
+    const spawns = events.filter((e) => e.type === 'spawn');
+    const exits = events.filter((e) => e.type === 'exit');
 
     // Initial spawn (1) + 3 restarts (2, 3, 4) = 4 total spawns
     expect(spawns).toHaveLength(4);
+    expect(exits).toHaveLength(4);
 
-    // Verify exponential backoff gaps: gap(1->2) >= ~30ms, gap(2->3) >= ~60ms, gap(3->4) >= ~120ms
-    const gap1 = spawns[1].at - spawns[0].at;
-    const gap2 = spawns[2].at - spawns[1].at;
-    const gap3 = spawns[3].at - spawns[2].at;
+    // Measure actual restart delay from each crash exit to the next spawn start:
+    // ~60ms (attempt 0), ~120ms (attempt 1), ~240ms (attempt 2)
+    const gap1 = spawns[1].at - exits[0].at;
+    const gap2 = spawns[2].at - exits[1].at;
+    const gap3 = spawns[3].at - exits[2].at;
     expect(gap2).toBeGreaterThan(gap1);
     expect(gap3).toBeGreaterThan(gap2);
 
@@ -536,5 +547,173 @@ server.listen(0, '127.0.0.1', () => {
     const lines = (await fs.readFile(spawnLogFile, 'utf8')).trim().split('\n');
     expect(lines).toHaveLength(1);
     expect(supervisor.getState()).toBe('stopped');
+  });
+
+  it('drains child.stdout after ready line so heavy stdout logging does not deadlock the sidecar', async () => {
+    const dir = await makeTempDir();
+    const fixtureScript = path.join(dir, 'chatty-stdout-sidecar.mjs');
+
+    await fs.writeFile(
+      fixtureScript,
+      `
+import http from 'node:http';
+const wsMod = await import(${JSON.stringify(WS_MODULE_URL)});
+const WebSocketServer = wsMod.WebSocketServer ?? wsMod.default?.WebSocketServer;
+
+const token = process.env.IDE_SIDECAR_TOKEN || '';
+let drainedAllStdout = false;
+
+const server = http.createServer((_req, res) => {
+  res.writeHead(426);
+  res.end();
+});
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  if (req.headers.authorization !== 'Bearer ' + token) {
+    socket.write('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.method === 'health.ping') {
+        const respond = () => {
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: drainedAllStdout } }));
+        };
+        if (drainedAllStdout) {
+          respond();
+          return;
+        }
+        // Write 4 MB (> OS pipe buffer) and only respond once stdout finishes flushing
+        const chunk = 'x'.repeat(16 * 1024) + '\\n';
+        let remaining = 256;
+        const pump = () => {
+          while (remaining > 0) {
+            remaining -= 1;
+            const ok = process.stdout.write(chunk);
+            if (!ok) {
+              process.stdout.once('drain', pump);
+              return;
+            }
+          }
+          drainedAllStdout = true;
+          respond();
+        };
+        pump();
+      }
+    });
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ ready: true, host: '127.0.0.1', port: addr.port }) + '\\n');
+});
+`,
+      'utf8'
+    );
+
+    const supervisor = new SidecarSupervisor({
+      sidecarEntryPath: fixtureScript,
+      readyTimeoutMs: 5_000,
+      requestTimeoutMs: 2_000,
+    });
+    activeSupervisors.push(supervisor);
+
+    await supervisor.start();
+    const res = await supervisor.request('health.ping', {});
+    expect(res).toEqual({ ok: true });
+    await supervisor.stop();
+  });
+
+  it('does not resurrect restart loop when stop() is called during failed restart cleanup', async () => {
+    const dir = await makeTempDir();
+    const spawnLogFile = path.join(dir, 'stop-during-cleanup.jsonl');
+    const restartFailedMarker = path.join(dir, 'restart-failed.marker');
+    const fixtureScript = path.join(dir, 'fail-restart-cleanup-sidecar.mjs');
+
+    // Spawn 1: connects cleanly then crashes after 20ms to enter restarting.
+    // Spawn 2: prints ready line, writes marker right before rejecting WS upgrade (HTTP 500)
+    // so #spawnAndConnect rejects into .catch -> #cleanupActiveProcess().
+    await fs.writeFile(
+      fixtureScript,
+      `
+import fs from 'node:fs';
+import http from 'node:http';
+const wsMod = await import(${JSON.stringify(WS_MODULE_URL)});
+const WebSocketServer = wsMod.WebSocketServer ?? wsMod.default?.WebSocketServer;
+
+let spawnIndex = 1;
+try {
+  const prev = fs.readFileSync(${JSON.stringify(spawnLogFile)}, 'utf8').trim().split('\\n').filter(Boolean);
+  spawnIndex = prev.length + 1;
+} catch {}
+fs.appendFileSync(${JSON.stringify(spawnLogFile)}, JSON.stringify({ spawnIndex }) + '\\n');
+
+const token = process.env.IDE_SIDECAR_TOKEN || '';
+const server = http.createServer((_req, res) => {
+  res.writeHead(426);
+  res.end();
+});
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  if (spawnIndex >= 2) {
+    fs.writeFileSync(${JSON.stringify(restartFailedMarker)}, 'rejected');
+    socket.write('HTTP/1.1 500 Internal Server Error\\r\\n\\r\\n');
+    socket.destroy();
+    return;
+  }
+  if (req.headers.authorization !== 'Bearer ' + token) {
+    socket.write('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    setTimeout(() => process.exit(1), 20);
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ ready: true, host: '127.0.0.1', port: addr.port }) + '\\n');
+});
+`,
+      'utf8'
+    );
+
+    const supervisor = new SidecarSupervisor({
+      sidecarEntryPath: fixtureScript,
+      maxRestarts: 3,
+      baseBackoffMs: 25,
+    });
+    activeSupervisors.push(supervisor);
+
+    const markerCreated = new Promise<void>((resolve) => {
+      const watcher = watch(dir, (_event, filename) => {
+        if (filename === 'restart-failed.marker' || existsSync(restartFailedMarker)) {
+          watcher.close();
+          resolve();
+        }
+      });
+      if (existsSync(restartFailedMarker)) {
+        watcher.close();
+        resolve();
+      }
+    });
+
+    await supervisor.start();
+
+    // Wait immediately (via fs.watch) until Spawn 2 rejects the WS upgrade
+    await markerCreated;
+
+    await supervisor.stop();
+    expect(supervisor.getState()).toBe('stopped');
+
+    await new Promise((r) => setTimeout(r, 250));
+    expect(supervisor.getState()).toBe('stopped');
+    const spawns = (await fs.readFile(spawnLogFile, 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+    expect(spawns).toHaveLength(2);
   });
 });
