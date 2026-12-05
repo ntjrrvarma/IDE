@@ -9,13 +9,20 @@ An open, local-first, Cursor-style AI IDE built on a **Thin VS Code Fork + Decou
 
 ---
 
-## Quickstart: Install & Use the Shareable `.vsix`
+## Quickstart: Clone, Build & Use the Shareable `.vsix`
 
-You can build and share a single cross-platform `.vsix` file that works on Windows, macOS, and Linux with zero native C++ build tools required.
+You can clone this repository and build a single cross-platform `.vsix` file that works on Windows, macOS, and Linux with zero native C++ build tools required.
 
-### 1. Build the `.vsix` (if you don't already have the file)
+**Prerequisites:** **Git**, **Node.js 20+**, **npm**, and **VS Code** (or **VSCodium**).
 
-Prerequisites: **Node.js 20+** and **npm**.
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/ntjrrvarma/IDE.git
+cd IDE
+```
+
+### 2. Install Dependencies & Build the `.vsix`
 
 ```bash
 npm install
@@ -28,21 +35,21 @@ This creates a self-contained extension package at:
 packages/vscode-extension/opencursor-0.1.0.vsix
 ```
 
-### 2. Install in VS Code or VSCodium
+### 3. Install in VS Code or VSCodium
 
 **Option A — Via UI:**
 1. Open **VS Code** or **VSCodium**.
 2. Open the **Extensions** panel (`Ctrl+Shift+X` on Windows/Linux, `Cmd+Shift+X` on macOS).
 3. Click the **`...`** menu in the top-right corner of the Extensions panel → **Install from VSIX...**
-4. Select `packages/vscode-extension/opencursor-0.1.0.vsix`.
+4. Select `packages/vscode-extension/opencursor-0.1.0.vsix` inside your `IDE` folder.
 
-**Option B — Via Terminal:**
+**Option B — Via Terminal (from inside `IDE`):**
 ```bash
 code --install-extension packages/vscode-extension/opencursor-0.1.0.vsix
 ```
 *(For VSCodium, replace `code` with `codium`.)*
 
-### 3. Configure a Model (Cloud API Key or Local LLM)
+### 4. Configure a Model (Cloud API Key or Local LLM)
 
 1. Click the **OpenCursor AI** diamond icon in the left Activity Bar (or click the bottom-right status bar pill `AI: ...`).
 2. Open the **Models & Keys** view:
@@ -50,7 +57,7 @@ code --install-extension packages/vscode-extension/opencursor-0.1.0.vsix
    - **Using Cloud BYOK:** Paste your API key next to OpenAI, Anthropic, Gemini, OpenRouter, or Custom OpenAI-Compatible (add Base URL for custom endpoints) and click **Save & Test**.
 3. Under **Model Routing**, select your **Default** model (and optional per-role overrides).
 
-### 4. Chat with `@file` Context
+### 5. Chat with `@file` Context
 
 1. Open the **Ask Chat** view in the OpenCursor sidebar (or press **`Ctrl+Shift+L`** on Windows/Linux / **`Cmd+Shift+L`** on macOS).
 2. Click **`+ Active File`** or **`+ @file`** to attach files from your open workspace.
