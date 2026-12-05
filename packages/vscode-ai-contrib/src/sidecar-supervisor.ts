@@ -11,6 +11,14 @@ import {
   type RpcResult,
 } from '@ide/ai-protocol';
 
+export interface SidecarClientLike {
+  request<M extends RpcMethod>(
+    method: M,
+    params: RpcParams<M>
+  ): Promise<RpcResult<M>>;
+  onNotification(listener: (n: RpcNotification) => void): () => void;
+}
+
 export type SidecarState =
   | 'stopped'
   | 'starting'
