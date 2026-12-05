@@ -1,3 +1,6 @@
+# Phase 1 baseline template: Register @ide/vscode-ai-contrib mounted at src/vs/workbench/contrib/ai/.
+# Note: Line offsets in 0001/0002 are Phase 1 baseline templates and should be refreshed
+# against the live microsoft/vscode@1.99.3 clone on first build.
 diff --git a/src/vs/workbench/workbench.desktop.main.ts b/src/vs/workbench/workbench.desktop.main.ts
 --- a/src/vs/workbench/workbench.desktop.main.ts
 +++ b/src/vs/workbench/workbench.desktop.main.ts
@@ -5,4 +8,4 @@ diff --git a/src/vs/workbench/workbench.desktop.main.ts b/src/vs/workbench/workb
  // Standard desktop workbench contributions
  import './contrib/welcomeGettingStarted/browser/gettingStarted.contribution.js';
  import './contrib/chat/browser/chat.contribution.js';
-+import './contrib/ai/workbench-registration.js';
++import './contrib/ai/dist/workbench-registration.js';

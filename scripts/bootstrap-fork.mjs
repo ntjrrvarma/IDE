@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkPrereqs } from './check-prereqs.mjs';
 import {
   applyPatchSeries,
@@ -63,6 +63,80 @@ function runCommand(cmd, args, cwd) {
   });
 }
 
+function runGitCapture(args, cwd) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  }).trim();
+}
+
+function tryRevParse(ref, cwd) {
+  try {
+    return runGitCapture(['rev-parse', '--verify', ref], cwd);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ensures upstreamDir is a clean checkout of upstreamTag from upstreamRepo.
+ * Removes incomplete directories lacking .git before cloning, and fetches/checks out
+ * upstreamTag if an existing checkout points at a different commit/tag.
+ */
+export function ensureUpstreamCheckout({
+  upstreamDir,
+  upstreamRepo,
+  upstreamTag,
+  parentCwd = path.dirname(upstreamDir),
+  exec = runCommand,
+  revParse = tryRevParse,
+}) {
+  const gitDir = path.join(upstreamDir, '.git');
+  if (!fs.existsSync(gitDir)) {
+    let cleanedIncomplete = false;
+    if (fs.existsSync(upstreamDir)) {
+      fs.rmSync(upstreamDir, { recursive: true, force: true });
+      cleanedIncomplete = true;
+    }
+    fs.mkdirSync(path.dirname(upstreamDir), { recursive: true });
+    exec(
+      'git',
+      [
+        'clone',
+        '--depth',
+        '1',
+        '--branch',
+        upstreamTag,
+        upstreamRepo,
+        upstreamDir,
+      ],
+      parentCwd
+    );
+    return { action: 'cloned', cleanedIncomplete, upstreamTag };
+  }
+
+  exec('git', ['reset', '--hard'], upstreamDir);
+  exec('git', ['clean', '-fd'], upstreamDir);
+
+  const headCommit = revParse('HEAD', upstreamDir);
+  const tagCommit = revParse(`refs/tags/${upstreamTag}^{commit}`, upstreamDir);
+
+  if (!headCommit || !tagCommit || headCommit !== tagCommit) {
+    const tagRefspec = `refs/tags/${upstreamTag}:refs/tags/${upstreamTag}`;
+    exec('git', ['fetch', '--depth', '1', 'origin', tagRefspec], upstreamDir);
+    exec(
+      'git',
+      ['checkout', '--force', `refs/tags/${upstreamTag}`],
+      upstreamDir
+    );
+    return { action: 'updated', syncedTag: true, upstreamTag };
+  }
+
+  return { action: 'reset', syncedTag: false, upstreamTag };
+}
+
 function resolveGulpTask(target) {
   switch (target) {
     case 'win32-x64':
@@ -116,28 +190,15 @@ function main() {
     process.stderr.write(`WARNING: ${warning}\n`);
   }
 
-  if (!fs.existsSync(upstreamDir)) {
-    fs.mkdirSync(path.dirname(upstreamDir), { recursive: true });
-    runCommand(
-      'git',
-      [
-        'clone',
-        '--depth',
-        '1',
-        '--branch',
-        forkConfig.upstreamTag,
-        forkConfig.upstreamRepo,
-        upstreamDir,
-      ],
-      repoRoot
-    );
-  } else {
-    process.stdout.write(
-      `Using existing upstream clone at ${upstreamDir}; resetting working tree to ${forkConfig.upstreamTag}...\n`
-    );
-    runCommand('git', ['checkout', '--', '.'], upstreamDir);
-    runCommand('git', ['clean', '-fd'], upstreamDir);
-  }
+  const checkoutResult = ensureUpstreamCheckout({
+    upstreamDir,
+    upstreamRepo: forkConfig.upstreamRepo,
+    upstreamTag: forkConfig.upstreamTag,
+    parentCwd: repoRoot,
+  });
+  process.stdout.write(
+    `Upstream checkout (${checkoutResult.action}) at ${upstreamDir} @ ${forkConfig.upstreamTag}\n`
+  );
 
   const { applied } = applyPatchSeries(upstreamDir, patchesDir);
   process.stdout.write(
@@ -165,9 +226,15 @@ function main() {
   }
 }
 
-try {
-  main();
-} catch (err) {
-  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
+const isMain =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMain) {
+  try {
+    main();
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
 }

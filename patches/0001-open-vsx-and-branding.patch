@@ -1,3 +1,6 @@
+# Phase 1 baseline template: Open VSX marketplace and branding overrides for product.json.
+# Note: Line offsets in 0001/0002 are Phase 1 baseline templates and should be refreshed
+# against the live microsoft/vscode@1.99.3 clone on first build.
 diff --git a/product.json b/product.json
 --- a/product.json
 +++ b/product.json

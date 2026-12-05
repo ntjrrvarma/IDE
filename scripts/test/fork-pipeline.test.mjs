@@ -2,8 +2,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { ensureUpstreamCheckout } from '../bootstrap-fork.mjs';
 import { checkPrereqs } from '../check-prereqs.mjs';
 import {
   applyPatchSeries,
@@ -315,7 +316,7 @@ describe('upstream patch baselines and scripts', () => {
     expect(patch1).toContain('product.json');
     expect(patch1).toContain('https://open-vsx.org/vscode/gallery');
     expect(patch2).toContain('src/vs/workbench/workbench.desktop.main.ts');
-    expect(patch2).toContain('./contrib/ai/workbench-registration.js');
+    expect(patch2).toContain('./contrib/ai/dist/workbench-registration.js');
     expect(signSh).toContain('LOCAL_CERT_NAME');
     expect(signSh).toContain('safeStorage');
   });
@@ -346,5 +347,97 @@ describe('upstream patch baselines and scripts', () => {
         { cwd: repoRoot, encoding: 'utf8', stdio: 'pipe' }
       )
     ).toThrow();
+  });
+});
+
+describe('ensureUpstreamCheckout', () => {
+  function createTaggedOriginRepo() {
+    const originDir = initTempGitRepo({ 'version.txt': '1.0.0\n' });
+    git(originDir, ['tag', '1.0.0']);
+    fs.writeFileSync(path.join(originDir, 'version.txt'), '2.0.0\n', 'utf8');
+    git(originDir, ['add', 'version.txt']);
+    git(originDir, ['commit', '-m', 'bump to 2.0.0']);
+    git(originDir, ['tag', '2.0.0']);
+    return {
+      originDir,
+      originUrl: pathToFileURL(originDir).href,
+    };
+  }
+
+  it('removes incomplete upstreamDir lacking .git and shallow-clones the pinned tag', () => {
+    const { originUrl } = createTaggedOriginRepo();
+    const workspaceDir = makeTempDir('ide-upstream-incomplete-');
+    const upstreamDir = path.join(workspaceDir, '.upstream', 'vscode');
+
+    // Simulate an aborted clone that left a stray directory without .git
+    fs.mkdirSync(upstreamDir, { recursive: true });
+    fs.writeFileSync(path.join(upstreamDir, 'partial.tmp'), 'stale', 'utf8');
+
+    const result = ensureUpstreamCheckout({
+      upstreamDir,
+      upstreamRepo: originUrl,
+      upstreamTag: '1.0.0',
+      parentCwd: workspaceDir,
+    });
+
+    expect(result).toEqual({
+      action: 'cloned',
+      cleanedIncomplete: true,
+      upstreamTag: '1.0.0',
+    });
+    expect(fs.existsSync(path.join(upstreamDir, '.git'))).toBe(true);
+    expect(fs.existsSync(path.join(upstreamDir, 'partial.tmp'))).toBe(false);
+    expect(
+      fs.readFileSync(path.join(upstreamDir, 'version.txt'), 'utf8').trim()
+    ).toBe('1.0.0');
+  });
+
+  it('resets dirty working tree on matching tag and fetches+checks out when upstreamTag bumps', () => {
+    const { originUrl } = createTaggedOriginRepo();
+    const workspaceDir = makeTempDir('ide-upstream-sync-');
+    const upstreamDir = path.join(workspaceDir, '.upstream', 'vscode');
+
+    ensureUpstreamCheckout({
+      upstreamDir,
+      upstreamRepo: originUrl,
+      upstreamTag: '1.0.0',
+      parentCwd: workspaceDir,
+    });
+
+    // Dirty the working tree + add untracked file on same tag
+    fs.writeFileSync(path.join(upstreamDir, 'version.txt'), 'dirty\n', 'utf8');
+    fs.writeFileSync(path.join(upstreamDir, 'untracked.txt'), 'junk\n', 'utf8');
+
+    const resetResult = ensureUpstreamCheckout({
+      upstreamDir,
+      upstreamRepo: originUrl,
+      upstreamTag: '1.0.0',
+      parentCwd: workspaceDir,
+    });
+    expect(resetResult).toEqual({
+      action: 'reset',
+      syncedTag: false,
+      upstreamTag: '1.0.0',
+    });
+    expect(
+      fs.readFileSync(path.join(upstreamDir, 'version.txt'), 'utf8').trim()
+    ).toBe('1.0.0');
+    expect(fs.existsSync(path.join(upstreamDir, 'untracked.txt'))).toBe(false);
+
+    // Bump upstreamTag to 2.0.0 and verify fetch + checkout
+    const updateResult = ensureUpstreamCheckout({
+      upstreamDir,
+      upstreamRepo: originUrl,
+      upstreamTag: '2.0.0',
+      parentCwd: workspaceDir,
+    });
+    expect(updateResult).toEqual({
+      action: 'updated',
+      syncedTag: true,
+      upstreamTag: '2.0.0',
+    });
+    expect(
+      fs.readFileSync(path.join(upstreamDir, 'version.txt'), 'utf8').trim()
+    ).toBe('2.0.0');
   });
 });
