@@ -3,4 +3,9 @@
 /AI_ECOSYSTEM_PLAYBOOK.md
 /.superpowers/
 
+# Build & dependencies
+node_modules/
+dist/
+.upstream/
+*.tsbuildinfo
 
