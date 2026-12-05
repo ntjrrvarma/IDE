@@ -74,6 +74,11 @@ export class ModelsController {
   readonly #secretStore: SecretStore;
   readonly #sidecar: SidecarClientLike;
   readonly #listeners = new Set<(state: ModelsState) => void>();
+  readonly #providerBaseUrls = new Map<ProviderId, string>();
+  #unsubscribeReady: (() => void) | null = null;
+  #initialized = false;
+  #disposed = false;
+  #syncEpoch = 0;
 
   #state: ModelsState = {
     models: [],
@@ -86,19 +91,21 @@ export class ModelsController {
   constructor(secretStore: SecretStore, sidecar: SidecarClientLike) {
     this.#secretStore = secretStore;
     this.#sidecar = sidecar;
+    this.#unsubscribeReady =
+      sidecar.onDidReady?.(() => {
+        if (!this.#initialized || this.#disposed) {
+          return;
+        }
+        void this.#resyncAfterRestart().catch(() => {
+          // Isolate background resync failures if the sidecar disconnects mid-sync
+        });
+      }) ?? null;
   }
 
   async initialize(): Promise<void> {
+    const epoch = ++this.#syncEpoch;
     const configuredProviders = await this.#secretStore.listConfiguredProviders();
-    for (const provider of configuredProviders) {
-      const apiKey = await this.#secretStore.getKey(provider);
-      if (apiKey !== null && apiKey.length > 0) {
-        await this.#sidecar.request('providers.setCredentials', {
-          provider,
-          apiKey,
-        });
-      }
-    }
+    await this.#replayCredentials(configuredProviders);
 
     const { config } = await this.#sidecar.request('routing.getConfig', {});
     const { models, localStatuses } = await this.#sidecar.request(
@@ -106,6 +113,11 @@ export class ModelsController {
       {}
     );
 
+    if (this.#disposed || epoch !== this.#syncEpoch) {
+      return;
+    }
+
+    this.#initialized = true;
     this.#updateState({
       models,
       localStatuses,
@@ -119,11 +131,26 @@ export class ModelsController {
     apiKey: string,
     baseUrl?: string
   ): Promise<{ ok: boolean; models: ModelDescriptor[]; error?: string }> {
-    await this.#secretStore.setKey(provider, apiKey);
+    const trimmedKey = apiKey.trim();
+    if (trimmedKey.length === 0) {
+      throw new Error('API key must not be empty');
+    }
+
+    const trimmedBaseUrl = baseUrl?.trim();
+    const normalizedBaseUrl =
+      trimmedBaseUrl && trimmedBaseUrl.length > 0 ? trimmedBaseUrl : undefined;
+
+    await this.#secretStore.setKey(provider, trimmedKey);
+    if (normalizedBaseUrl !== undefined) {
+      this.#providerBaseUrls.set(provider, normalizedBaseUrl);
+    }
+
     await this.#sidecar.request('providers.setCredentials', {
       provider,
-      apiKey,
-      ...(baseUrl !== undefined ? { baseUrl } : {}),
+      apiKey: trimmedKey,
+      ...(normalizedBaseUrl !== undefined
+        ? { baseUrl: normalizedBaseUrl }
+        : {}),
     });
 
     const testResult = await this.#sidecar.request('providers.testConnection', {
@@ -147,6 +174,7 @@ export class ModelsController {
 
   async removeApiKey(provider: ProviderId): Promise<void> {
     await this.#secretStore.deleteKey(provider);
+    this.#providerBaseUrls.delete(provider);
     await this.#sidecar.request('providers.setCredentials', {
       provider,
       apiKey: null,
@@ -216,6 +244,73 @@ export class ModelsController {
     return () => {
       this.#listeners.delete(listener);
     };
+  }
+
+  dispose(): void {
+    if (this.#disposed) {
+      return;
+    }
+    this.#disposed = true;
+    this.#unsubscribeReady?.();
+    this.#unsubscribeReady = null;
+    this.#listeners.clear();
+  }
+
+  async #replayCredentials(
+    configuredProviders: readonly ProviderId[]
+  ): Promise<void> {
+    for (const provider of configuredProviders) {
+      if (this.#disposed) {
+        return;
+      }
+      const apiKey = await this.#secretStore.getKey(provider);
+      if (this.#disposed) {
+        return;
+      }
+      if (apiKey !== null && apiKey.length > 0) {
+        const baseUrl = this.#providerBaseUrls.get(provider);
+        await this.#sidecar.request('providers.setCredentials', {
+          provider,
+          apiKey,
+          ...(baseUrl !== undefined ? { baseUrl } : {}),
+        });
+      }
+    }
+  }
+
+  async #resyncAfterRestart(): Promise<void> {
+    const epoch = ++this.#syncEpoch;
+    const configuredProviders = await this.#secretStore.listConfiguredProviders();
+    if (this.#disposed || epoch !== this.#syncEpoch) {
+      return;
+    }
+
+    await this.#replayCredentials(configuredProviders);
+    if (this.#disposed || epoch !== this.#syncEpoch) {
+      return;
+    }
+
+    await this.#sidecar.request('routing.setConfig', {
+      config: cloneRouting(this.#state.routing),
+    });
+    if (this.#disposed || epoch !== this.#syncEpoch) {
+      return;
+    }
+
+    const [listed, latestConfigured] = await Promise.all([
+      this.#sidecar.request('models.list', {}),
+      this.#secretStore.listConfiguredProviders(),
+    ]);
+    if (this.#disposed || epoch !== this.#syncEpoch) {
+      return;
+    }
+
+    this.#updateState({
+      models: listed.models,
+      localStatuses: listed.localStatuses,
+      routing: this.#state.routing,
+      configuredProviders: latestConfigured,
+    });
   }
 
   #updateState(next: Omit<ModelsState, 'statusBarLabel'>): void {

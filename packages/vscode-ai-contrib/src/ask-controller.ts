@@ -100,6 +100,9 @@ export class AskController {
   }
 
   async cancelActive(): Promise<void> {
+    if (this.#disposed) {
+      return;
+    }
     const activeTurn = this.#findActiveTurn();
     if (!activeTurn) {
       return;
@@ -108,6 +111,10 @@ export class AskController {
     await this.#sidecar.request('chat.cancel', {
       requestId: activeTurn.requestId,
     });
+
+    if (this.#disposed) {
+      return;
+    }
 
     if (activeTurn.status === 'streaming') {
       activeTurn.status = 'cancelled';

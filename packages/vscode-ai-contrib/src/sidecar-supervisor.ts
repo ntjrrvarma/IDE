@@ -17,6 +17,24 @@ export interface SidecarClientLike {
     params: RpcParams<M>
   ): Promise<RpcResult<M>>;
   onNotification(listener: (n: RpcNotification) => void): () => void;
+  onDidReady?(listener: () => void): () => void;
+}
+
+export function buildSidecarSpawnEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  nodePath: string,
+  execPath: string,
+  versions: Record<string, string | undefined>,
+  token: string
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    IDE_SIDECAR_TOKEN: token,
+  };
+  if (nodePath === execPath && Boolean(versions.electron)) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  }
+  return env;
 }
 
 export type SidecarState =
@@ -202,6 +220,8 @@ export class SidecarSupervisor {
   readonly #pendingRequests = new Map<number, PendingRpcRequest>();
   readonly #activeChatRequestIds = new Set<string>();
   readonly #listeners = new Set<(n: RpcNotification) => void>();
+  readonly #readyListeners = new Set<() => void>();
+  readonly #pendingTerminations = new Set<Promise<void>>();
 
   constructor(options: SidecarSupervisorOptions) {
     this.#sidecarEntryPath = options.sidecarEntryPath;
@@ -231,6 +251,13 @@ export class SidecarSupervisor {
     };
   }
 
+  onDidReady(listener: () => void): () => void {
+    this.#readyListeners.add(listener);
+    return () => {
+      this.#readyListeners.delete(listener);
+    };
+  }
+
   async start(): Promise<void> {
     if (this.#stopPromise) {
       await this.#stopPromise;
@@ -252,9 +279,11 @@ export class SidecarSupervisor {
         await this.#spawnAndConnect(gen);
       } catch (err) {
         if (this.#generation === gen && this.#state !== 'stopped') {
-          this.#generation += 1;
+          const cleanupGen = ++this.#generation;
           await this.#cleanupActiveProcess();
-          this.#state = 'failed';
+          if (cleanupGen === this.#generation && this.getState() !== 'stopped') {
+            this.#state = 'failed';
+          }
         }
         throw err;
       } finally {
@@ -282,6 +311,9 @@ export class SidecarSupervisor {
       this.#activeChatRequestIds.clear();
 
       await this.#cleanupActiveProcess();
+      while (this.#pendingTerminations.size > 0) {
+        await Promise.allSettled(Array.from(this.#pendingTerminations));
+      }
       this.#startPromise = null;
     };
 
@@ -382,11 +414,15 @@ export class SidecarSupervisor {
 
   async #spawnAndConnect(gen: number): Promise<void> {
     const token = crypto.randomBytes(32).toString('hex');
+    const env = buildSidecarSpawnEnv(
+      process.env,
+      this.#nodePath,
+      process.execPath,
+      process.versions as Record<string, string | undefined>,
+      token
+    );
     const child = spawn(this.#nodePath, [this.#sidecarEntryPath], {
-      env: {
-        ...process.env,
-        IDE_SIDECAR_TOKEN: token,
-      },
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -479,7 +515,7 @@ export class SidecarSupervisor {
     );
 
     if (gen !== this.#generation) {
-      await terminateChildProcess(child);
+      await this.#terminateChild(child);
       throw new Error('Sidecar stopped during startup');
     }
 
@@ -586,7 +622,7 @@ export class SidecarSupervisor {
 
     if (gen !== this.#generation) {
       closeWebSocketQuietly(ws);
-      await terminateChildProcess(child);
+      await this.#terminateChild(child);
       throw new Error('Sidecar stopped during startup');
     }
 
@@ -599,6 +635,8 @@ export class SidecarSupervisor {
       }
     }, STABILITY_RESET_MS);
     this.#stabilityTimer.unref?.();
+
+    this.#emitReady();
   }
 
   #attachRuntimeHandlers(
@@ -724,7 +762,7 @@ export class SidecarSupervisor {
 
     closeWebSocketQuietly(oldWs);
     if (oldChild) {
-      void terminateChildProcess(oldChild);
+      void this.#terminateChild(oldChild);
     }
 
     this.#rejectAllPending(new Error(reason));
@@ -788,6 +826,24 @@ export class SidecarSupervisor {
     }
   }
 
+  #emitReady(): void {
+    for (const listener of Array.from(this.#readyListeners)) {
+      try {
+        listener();
+      } catch {
+        // Isolate listener failures
+      }
+    }
+  }
+
+  #terminateChild(child: ChildProcess): Promise<void> {
+    const termination = terminateChildProcess(child).finally(() => {
+      this.#pendingTerminations.delete(termination);
+    });
+    this.#pendingTerminations.add(termination);
+    return termination;
+  }
+
   #rejectAllPending(err: Error): void {
     for (const entry of this.#pendingRequests.values()) {
       clearTimeout(entry.timer);
@@ -815,7 +871,7 @@ export class SidecarSupervisor {
 
     closeWebSocketQuietly(ws);
     if (child) {
-      await terminateChildProcess(child);
+      await this.#terminateChild(child);
     }
   }
 }

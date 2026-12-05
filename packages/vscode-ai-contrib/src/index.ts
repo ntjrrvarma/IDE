@@ -5,6 +5,7 @@ export {
 } from './secret-store.js';
 
 export {
+  buildSidecarSpawnEnv,
   SidecarRpcError,
   SidecarSupervisor,
   type SidecarClientLike,

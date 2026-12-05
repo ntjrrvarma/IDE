@@ -1,3 +1,4 @@
+import { ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import { existsSync, watch } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -5,13 +6,14 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RpcNotification } from '@ide/ai-protocol';
 import {
   SecretStore,
   type SafeStorageLike,
 } from '../src/secret-store.js';
 import {
+  buildSidecarSpawnEnv,
   SidecarSupervisor,
   type SidecarState,
 } from '../src/sidecar-supervisor.js';
@@ -715,5 +717,270 @@ server.listen(0, '127.0.0.1', () => {
       .split('\n')
       .filter(Boolean);
     expect(spawns).toHaveLength(2);
+  });
+
+  it('buildSidecarSpawnEnv sets ELECTRON_RUN_AS_NODE=1 only when running Electron binary as nodePath', () => {
+    const token = 'deadbeef'.repeat(8);
+
+    const electronDefaultEnv = buildSidecarSpawnEnv(
+      { PATH: '/usr/bin' },
+      '/Applications/OpenCursor.app/Contents/MacOS/OpenCursor',
+      '/Applications/OpenCursor.app/Contents/MacOS/OpenCursor',
+      { node: '20.18.0', electron: '34.0.0' },
+      token
+    );
+    expect(electronDefaultEnv.IDE_SIDECAR_TOKEN).toBe(token);
+    expect(electronDefaultEnv.ELECTRON_RUN_AS_NODE).toBe('1');
+
+    const plainNodeEnv = buildSidecarSpawnEnv(
+      { PATH: '/usr/bin' },
+      '/usr/local/bin/node',
+      '/usr/local/bin/node',
+      { node: '22.0.0' },
+      token
+    );
+    expect(plainNodeEnv.IDE_SIDECAR_TOKEN).toBe(token);
+    expect(plainNodeEnv.ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+    const customNodeInElectronEnv = buildSidecarSpawnEnv(
+      { PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '0' },
+      '/usr/local/bin/node',
+      '/Applications/OpenCursor.app/Contents/MacOS/OpenCursor',
+      { node: '20.18.0', electron: '34.0.0' },
+      token
+    );
+    expect(customNodeInElectronEnv.IDE_SIDECAR_TOKEN).toBe(token);
+    expect(customNodeInElectronEnv.ELECTRON_RUN_AS_NODE).toBe('0');
+  });
+
+  it('fires onDidReady on initial start and again on crash-recovery restart', async () => {
+    const dir = await makeTempDir();
+    const spawnLogFile = path.join(dir, 'ready-restart.jsonl');
+    const fixtureScript = path.join(dir, 'recovering-sidecar.mjs');
+
+    await fs.writeFile(
+      fixtureScript,
+      `
+import fs from 'node:fs';
+import http from 'node:http';
+const wsMod = await import(${JSON.stringify(WS_MODULE_URL)});
+const WebSocketServer = wsMod.WebSocketServer ?? wsMod.default?.WebSocketServer;
+
+let spawnIndex = 1;
+try {
+  const prev = fs.readFileSync(${JSON.stringify(spawnLogFile)}, 'utf8').trim().split('\\n').filter(Boolean);
+  spawnIndex = prev.length + 1;
+} catch {}
+fs.appendFileSync(${JSON.stringify(spawnLogFile)}, JSON.stringify({ spawnIndex }) + '\\n');
+
+const token = process.env.IDE_SIDECAR_TOKEN || '';
+const server = http.createServer((_req, res) => {
+  res.writeHead(426);
+  res.end();
+});
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  if (req.headers.authorization !== 'Bearer ' + token) {
+    socket.write('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    if (spawnIndex === 1) {
+      setTimeout(() => process.exit(1), 25);
+    }
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.method === 'health.ping') {
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }));
+      }
+    });
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ ready: true, host: '127.0.0.1', port: addr.port }) + '\\n');
+});
+`,
+      'utf8'
+    );
+
+    const supervisor = new SidecarSupervisor({
+      sidecarEntryPath: fixtureScript,
+      maxRestarts: 2,
+      baseBackoffMs: 40,
+    });
+    activeSupervisors.push(supervisor);
+
+    const observedStates: SidecarState[] = [];
+    const unsub = supervisor.onDidReady(() => {
+      observedStates.push(supervisor.getState());
+    });
+
+    await supervisor.start();
+    expect(observedStates).toEqual(['ready']);
+
+    await waitForCondition(() => observedStates.length >= 2, 5_000);
+    expect(observedStates).toEqual(['ready', 'ready']);
+    await expect(supervisor.request('health.ping', {})).resolves.toEqual({
+      ok: true,
+    });
+
+    unsub();
+    await supervisor.stop();
+  });
+
+  it('preserves stopped state when stop() is called during failed start() cleanup and awaits child termination', async () => {
+    const dir = await makeTempDir();
+    const fixtureScript = path.join(dir, 'fail-start-cleanup-sidecar.mjs');
+
+    await fs.writeFile(
+      fixtureScript,
+      `
+import http from 'node:http';
+const server = http.createServer((_req, res) => {
+  res.writeHead(426);
+  res.end();
+});
+server.on('upgrade', (_req, socket) => {
+  socket.write('HTTP/1.1 500 Internal Server Error\\r\\n\\r\\n');
+  socket.destroy();
+});
+server.listen(0, '127.0.0.1', () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ ready: true, host: '127.0.0.1', port: addr.port }) + '\\n');
+});
+`,
+      'utf8'
+    );
+
+    const supervisor = new SidecarSupervisor({
+      sidecarEntryPath: fixtureScript,
+      maxRestarts: 0,
+    });
+    activeSupervisors.push(supervisor);
+
+    let cleanupKillStarted = false;
+    let delayedExitCompleted = false;
+    let spawnedChild: ChildProcess | null = null;
+    const originalKill = ChildProcess.prototype.kill;
+    const killSpy = vi
+      .spyOn(ChildProcess.prototype, 'kill')
+      .mockImplementation(function (this: ChildProcess, signal?: NodeJS.Signals | number) {
+        spawnedChild = this;
+        if (signal === 'SIGTERM' && !cleanupKillStarted) {
+          cleanupKillStarted = true;
+          setTimeout(() => {
+            delayedExitCompleted = true;
+            originalKill.call(this, 'SIGKILL');
+          }, 100);
+          return true;
+        }
+        return originalKill.call(this, signal);
+      });
+
+    try {
+      const startPromise = supervisor.start();
+      const startHandled = startPromise.catch((err: unknown) => err);
+
+      await waitForCondition(() => cleanupKillStarted, 5_000);
+
+      await supervisor.stop();
+      expect(delayedExitCompleted).toBe(true);
+      expect(supervisor.getState()).toBe('stopped');
+
+      const startErr = await startHandled;
+      expect(startErr).toBeInstanceOf(Error);
+      expect(supervisor.getState()).toBe('stopped');
+      expect(
+        spawnedChild !== null &&
+          ((spawnedChild as ChildProcess).exitCode !== null ||
+            (spawnedChild as ChildProcess).signalCode !== null)
+      ).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+    }
+  });
+
+  it('stop() awaits pending child termination triggered by unexpected disconnect', async () => {
+    const dir = await makeTempDir();
+    const fixtureScript = path.join(dir, 'ws-drop-stay-alive-sidecar.mjs');
+
+    await fs.writeFile(
+      fixtureScript,
+      `
+import http from 'node:http';
+const wsMod = await import(${JSON.stringify(WS_MODULE_URL)});
+const WebSocketServer = wsMod.WebSocketServer ?? wsMod.default?.WebSocketServer;
+
+const token = process.env.IDE_SIDECAR_TOKEN || '';
+const server = http.createServer((_req, res) => {
+  res.writeHead(426);
+  res.end();
+});
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  if (req.headers.authorization !== 'Bearer ' + token) {
+    socket.write('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    setTimeout(() => ws.close(1011, 'drop'), 20);
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ ready: true, host: '127.0.0.1', port: addr.port }) + '\\n');
+});
+`,
+      'utf8'
+    );
+
+    const supervisor = new SidecarSupervisor({
+      sidecarEntryPath: fixtureScript,
+      maxRestarts: 2,
+      baseBackoffMs: 500,
+    });
+    activeSupervisors.push(supervisor);
+
+    let terminationStarted = false;
+    let delayedExitCompleted = false;
+    let terminatedChild: ChildProcess | null = null;
+    const originalKill = ChildProcess.prototype.kill;
+    const killSpy = vi
+      .spyOn(ChildProcess.prototype, 'kill')
+      .mockImplementation(function (this: ChildProcess, signal?: NodeJS.Signals | number) {
+        terminatedChild = this;
+        if (signal === 'SIGTERM' && !terminationStarted) {
+          terminationStarted = true;
+          setTimeout(() => {
+            delayedExitCompleted = true;
+            originalKill.call(this, 'SIGKILL');
+          }, 120);
+          return true;
+        }
+        return originalKill.call(this, signal);
+      });
+
+    try {
+      await supervisor.start();
+      await waitForCondition(
+        () => terminationStarted && supervisor.getState() === 'restarting',
+        5_000
+      );
+      expect(delayedExitCompleted).toBe(false);
+
+      await supervisor.stop();
+      expect(delayedExitCompleted).toBe(true);
+      expect(supervisor.getState()).toBe('stopped');
+      expect(
+        terminatedChild !== null &&
+          ((terminatedChild as ChildProcess).exitCode !== null ||
+            (terminatedChild as ChildProcess).signalCode !== null)
+      ).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 });

@@ -258,6 +258,69 @@ describe('discoverLocalProviders', () => {
       modelCount: 0,
     });
   });
+
+  it('strips trailing /v1 from custom lmstudio and llamacpp endpoints so /v1/models is not doubled', async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      requestedUrls.push(url);
+
+      if (url === 'http://127.0.0.1:11434/api/tags') {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      if (url === 'http://127.0.0.1:1234/v1/models') {
+        return new Response(
+          JSON.stringify({ data: [{ id: 'lmstudio-model' }] }),
+          { status: 200 }
+        );
+      }
+      if (url === 'http://127.0.0.1:8080/v1/models') {
+        return new Response(
+          JSON.stringify({ data: [{ id: 'llamacpp-model' }] }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const result = await discoverLocalProviders({
+      endpoints: {
+        ollama: 'http://127.0.0.1:11434/',
+        lmstudio: 'http://127.0.0.1:1234/v1',
+        llamacpp: 'http://127.0.0.1:8080/v1/',
+      },
+      fetchFn: fetchMock,
+    });
+
+    expect(requestedUrls).toEqual(
+      expect.arrayContaining([
+        'http://127.0.0.1:11434/api/tags',
+        'http://127.0.0.1:1234/v1/models',
+        'http://127.0.0.1:8080/v1/models',
+      ])
+    );
+    expect(requestedUrls.some((url) => url.includes('/v1/v1/'))).toBe(false);
+    expect(result.statuses).toEqual([
+      {
+        provider: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434',
+        reachable: true,
+        modelCount: 0,
+      },
+      {
+        provider: 'lmstudio',
+        baseUrl: 'http://127.0.0.1:1234',
+        reachable: true,
+        modelCount: 1,
+      },
+      {
+        provider: 'llamacpp',
+        baseUrl: 'http://127.0.0.1:8080',
+        reachable: true,
+        modelCount: 1,
+      },
+    ]);
+  });
 });
 
 describe('pricing and context window helpers', () => {

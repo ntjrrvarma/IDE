@@ -283,6 +283,8 @@ export function registerAiWorkbenchContribution(
   const disposables: Disposable[] = [];
   let disposed = false;
 
+  disposables.push(host.modelsController);
+
   const statusBar = host.createStatusBarItem({
     id: 'ai.modelStatus',
     text: host.modelsController.getStatusBarLabel(),

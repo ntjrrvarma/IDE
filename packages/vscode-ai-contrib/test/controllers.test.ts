@@ -48,8 +48,10 @@ interface RecordedRpcCall {
 class FakeSidecarClient implements SidecarClientLike {
   readonly calls: RecordedRpcCall[] = [];
   readonly #listeners = new Set<(n: RpcNotification) => void>();
+  readonly #readyListeners = new Set<() => void>();
 
   readonly credentials = new Map<ProviderId, string | null>();
+  readonly baseUrls = new Map<ProviderId, string | undefined>();
   routing: RoutingConfig = {
     default: null,
     tab: null,
@@ -86,8 +88,40 @@ class FakeSidecarClient implements SidecarClientLike {
     }
   }
 
+  onDidReady(listener: () => void): () => void {
+    this.#readyListeners.add(listener);
+    return () => {
+      this.#readyListeners.delete(listener);
+    };
+  }
+
+  emitReady(): void {
+    for (const listener of Array.from(this.#readyListeners)) {
+      listener();
+    }
+  }
+
+  simulateRestartWipe(): void {
+    this.credentials.clear();
+    this.baseUrls.clear();
+    this.cloudModelsByProvider.clear();
+    this.routing = {
+      default: null,
+      tab: null,
+      inline: null,
+      agent: null,
+      embeddings: null,
+    };
+    this.calls.length = 0;
+    this.emitReady();
+  }
+
   get listenerCount(): number {
     return this.#listeners.size;
+  }
+
+  get readyListenerCount(): number {
+    return this.#readyListeners.size;
   }
 
   async request<M extends RpcMethod>(
@@ -100,7 +134,11 @@ class FakeSidecarClient implements SidecarClientLike {
       case 'providers.setCredentials': {
         const p = params as RpcParams<'providers.setCredentials'>;
         this.credentials.set(p.provider, p.apiKey);
+        if (p.baseUrl !== undefined) {
+          this.baseUrls.set(p.provider, p.baseUrl);
+        }
         if (p.apiKey === null) {
+          this.baseUrls.delete(p.provider);
           this.cloudModelsByProvider.delete(p.provider);
         }
         return { ok: true } as RpcResult<M>;
@@ -344,6 +382,118 @@ describe('ModelsController', () => {
       'qwen2.5-coder:7b',
     ]);
   });
+
+  it('rejects blank apiKey before touching SecretStore and omits empty/whitespace baseUrl on providers.setCredentials', async () => {
+    const dir = await makeTempDir();
+    const secretStore = new SecretStore({
+      storageFilePath: path.join(dir, 'secrets.json'),
+      devMasterSecret: 'test-master-secret',
+    });
+    const sidecar = new FakeSidecarClient();
+    const controller = new ModelsController(secretStore, sidecar);
+    await controller.initialize();
+    sidecar.calls.length = 0;
+
+    await expect(controller.saveApiKeyAndTest('openai', '   ')).rejects.toThrow(
+      'API key must not be empty'
+    );
+    expect(await secretStore.getKey('openai')).toBeNull();
+    expect(await secretStore.listConfiguredProviders()).toEqual([]);
+    expect(sidecar.calls).toEqual([]);
+
+    await controller.saveApiKeyAndTest('openai', '  sk-trimmed-key-123  ', '');
+    await controller.saveApiKeyAndTest('anthropic', 'sk-ant-456', '   ');
+
+    const setCredCalls = sidecar.calls.filter(
+      (c) => c.method === 'providers.setCredentials'
+    );
+    expect(setCredCalls).toHaveLength(2);
+    expect(setCredCalls[0].params).toEqual({
+      provider: 'openai',
+      apiKey: 'sk-trimmed-key-123',
+    });
+    expect(
+      Object.prototype.hasOwnProperty.call(setCredCalls[0].params, 'baseUrl')
+    ).toBe(false);
+    expect(setCredCalls[1].params).toEqual({
+      provider: 'anthropic',
+      apiKey: 'sk-ant-456',
+    });
+    expect(
+      Object.prototype.hasOwnProperty.call(setCredCalls[1].params, 'baseUrl')
+    ).toBe(false);
+    expect(await secretStore.getKey('openai')).toBe('sk-trimmed-key-123');
+  });
+
+  it('replays credentials, remembered baseUrls, and routing automatically on sidecar onDidReady after initialize() until dispose()', async () => {
+    const dir = await makeTempDir();
+    const secretStore = new SecretStore({
+      storageFilePath: path.join(dir, 'secrets.json'),
+      devMasterSecret: 'test-master-secret',
+    });
+    const sidecar = new FakeSidecarClient();
+    const controller = new ModelsController(secretStore, sidecar);
+
+    // Before initialize(), onDidReady must not trigger background resync
+    sidecar.emitReady();
+    expect(sidecar.calls).toEqual([]);
+
+    await controller.initialize();
+    await controller.saveApiKeyAndTest(
+      'custom',
+      'sk-custom-key-555',
+      ' https://llm.internal/v1 '
+    );
+    await controller.saveApiKeyAndTest('openai', 'sk-openai-key-777');
+    await controller.setRoleModel('agent', 'custom', 'custom-default');
+
+    let changeNotifications = 0;
+    controller.onDidChange(() => {
+      changeNotifications += 1;
+    });
+
+    // Simulate sidecar crash-recovery wipe and ready transition
+    sidecar.simulateRestartWipe();
+
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 2_000;
+      const poll = () => {
+        if (sidecar.calls.some((c) => c.method === 'models.list')) {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error('Timed out waiting for ModelsController resync'));
+          return;
+        }
+        setTimeout(poll, 10);
+      };
+      poll();
+    });
+
+    expect(sidecar.credentials.get('custom')).toBe('sk-custom-key-555');
+    expect(sidecar.baseUrls.get('custom')).toBe('https://llm.internal/v1');
+    expect(sidecar.credentials.get('openai')).toBe('sk-openai-key-777');
+    expect(sidecar.baseUrls.get('openai')).toBeUndefined();
+    expect(sidecar.routing.agent).toEqual({
+      provider: 'custom',
+      modelId: 'custom-default',
+    });
+    expect(sidecar.calls.map((c) => c.method)).toEqual([
+      'providers.setCredentials',
+      'providers.setCredentials',
+      'routing.setConfig',
+      'models.list',
+    ]);
+    expect(changeNotifications).toBeGreaterThanOrEqual(1);
+
+    controller.dispose();
+    expect(sidecar.readyListenerCount).toBe(0);
+
+    sidecar.simulateRestartWipe();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sidecar.calls).toEqual([]);
+  });
 });
 
 describe('AskController', () => {
@@ -485,8 +635,21 @@ describe('AskController', () => {
     });
     expect(ask.getTranscript()[1].responseText).toBe('Partial...');
 
+    const req3 = await ask.sendPrompt({
+      workspaceRoot: '/workspace/demo',
+      prompt: 'Third prompt',
+      fileMentions: [],
+    });
+
     ask.dispose();
     expect(sidecar.listenerCount).toBe(0);
+
+    await ask.cancelActive();
+    expect(sidecar.cancelledRequestIds).toEqual([req2]);
+    expect(ask.getTranscript()[2]).toMatchObject({
+      requestId: req3,
+      status: 'streaming',
+    });
   });
 });
 
@@ -564,6 +727,7 @@ describe('registerAiWorkbenchContribution', () => {
     };
 
     const contrib = registerAiWorkbenchContribution(host);
+    expect(sidecar.readyListenerCount).toBe(1);
 
     expect(Array.from(registeredCommands.keys()).sort()).toEqual([
       'ai.openAskSidebar',
@@ -624,6 +788,7 @@ describe('registerAiWorkbenchContribution', () => {
     contrib.dispose();
     // Idempotent second dispose
     contrib.dispose();
+    expect(sidecar.readyListenerCount).toBe(0);
 
     expect(registeredCommands.size).toBe(0);
     expect(disposedItems).toEqual(

@@ -705,4 +705,56 @@ describe('startSidecarServer', () => {
     server = undefined;
     expect(abortEvents).toHaveLength(2);
   });
+
+  it('emits chat.error when provider throws AbortError without client cancellation', async () => {
+    const router = new ModelRouter({
+      adapterFactory: (provider) => ({
+        provider,
+        async testConnection() {
+          return { ok: true, models: [] };
+        },
+        async *streamChat(): AsyncIterable<StreamChunk> {
+          yield { textDelta: 'partial ' };
+          throw new DOMException('Upstream request aborted by provider', 'AbortError');
+        },
+      }),
+    });
+    router.setCredentials('openai', 'sk-abort-test-key-123');
+    router.setRouting({
+      default: { provider: 'openai', modelId: 'gpt-4o' },
+    });
+
+    const askHandler = new AskHandler(router);
+    server = await startSidecarServer({
+      sessionToken: token,
+      router,
+      askHandler,
+    });
+
+    const ws = await connectWs(server.port, {
+      Authorization: `Bearer ${token}`,
+    });
+    const client = new RpcTestClient(ws);
+
+    try {
+      await client.request('chat.ask', {
+        requestId: 'req-provider-abort',
+        workspaceRoot: workspaceDir,
+        prompt: 'Trigger upstream abort',
+        fileMentions: [],
+      });
+
+      const errNotif = await client.waitForNotification(
+        (n) =>
+          n.method === 'chat.error' &&
+          n.params.requestId === 'req-provider-abort'
+      );
+      expect(errNotif.method).toBe('chat.error');
+      if (errNotif.method === 'chat.error') {
+        expect(errNotif.params.message).toContain('Upstream request aborted');
+      }
+    } finally {
+      await client.close();
+    }
+  });
 });

@@ -58,15 +58,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isAbortError(err: unknown): boolean {
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    'name' in err &&
-    (err as { name?: unknown }).name === 'AbortError'
-  );
-}
-
 function isAuthorized(
   authHeader: string | undefined,
   expectedToken: string
@@ -207,7 +198,7 @@ export async function startSidecarServer(
         });
       }
     } catch (err) {
-      if (!controller.signal.aborted && !isAbortError(err)) {
+      if (!controller.signal.aborted) {
         sendJson(state.ws, {
           jsonrpc: '2.0',
           method: 'chat.error',

@@ -51,8 +51,12 @@ interface ProviderProbeResult {
   status: LocalProviderStatus;
 }
 
-function normalizeBaseUrl(rawUrl: string): string {
-  return rawUrl.trim().replace(/\/+$/, '');
+function normalizeBaseUrl(provider: LocalProviderId, rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (provider === 'lmstudio' || provider === 'llamacpp') {
+    return trimmed.replace(/\/v1$/i, '');
+  }
+  return trimmed;
 }
 
 function formatErrorMessage(err: unknown): string {
@@ -192,7 +196,7 @@ export async function discoverLocalProviders(
   const results = await Promise.all(
     LOCAL_PROVIDERS.map((provider) => {
       const rawUrl = options.endpoints?.[provider] ?? LOCAL_PROVIDER_DEFAULTS[provider];
-      const baseUrl = normalizeBaseUrl(rawUrl);
+      const baseUrl = normalizeBaseUrl(provider, rawUrl);
       return probeLocalProvider(provider, baseUrl, timeoutMs, fetchFn);
     })
   );
